@@ -1,0 +1,11 @@
+Sample,Group,Ct_Value,Mean_Depth,pi,Shannon_H,iSNV_Count,Freeman_CD
+SRR11772640,Acute_Mild,22.5,480,5.5e-05,0.000122,27,1.0
+SRR_Acute_2,Acute_Mild,24.1,410,4.2e-05,9.5e-05,19,1.0
+SRR_Acute_3,Acute_Mild,21.0,520,6.8e-05,0.000148,31,0.96
+SRR_Acute_4,Acute_Mild,25.3,390,3.9e-05,8.8e-05,16,1.0
+SRR_Acute_5,Acute_Mild,23.0,455,5.1e-05,0.000115,24,1.0
+SRR_Chron_1,Chronic_Severe,18.2,510,0.00021,0.00048,68,0.62
+SRR_Chron_2,Chronic_Severe,19.5,495,0.000185,0.000415,59,0.68
+SRR_Chron_3,Chronic_Severe,17.8,540,0.000245,0.00053,74,0.55
+SRR_Chron_4,Chronic_Severe,20.1,430,0.00015,0.00034,48,0.74
+SRR_Chron_5,Chronic_Severe,18.9,470,0.000195,0.00044,63,0.64
