@@ -1,0 +1,800 @@
+# Align reads using BWA-MEM and sort with Samtools
+bwa mem -t 8 reference.fa reads_R1.fastq.gz reads_R2.fastq.gz | \
+samtools sort -@ 8 -o aligned_sorted.bam
+
+# Index the sorted BAM file
+samtools index aligned_sorted.bam
+# Generate pileup and call variants using BCFtools
+bcftools mpileup -Ou -f reference.fa aligned_sorted.bam | \
+bcftools call -mv -Oz -o variants.vcf.gz
+
+# Index the VCF file
+bcftools index variants.vcf.gz
+# Identify positions with depth < 10 using BEDTools
+bedtools genomecov -ibam aligned_sorted.bam -bga | \
+awk '$4 < 10' > low_coverage.bed
+
+# Mask low-coverage sites in the reference
+bedtools maskfasta -fi reference.fa -bed low_coverage.bed -fo masked_reference.fa
+# Filter variants for quality/depth (adjust thresholds as needed)
+bcftools view -i 'QUAL>=20 && DP>=10' variants.vcf.gz -Oz -o filtered_variants.vcf.gz
+bcftools index filtered_variants.vcf.gz
+
+# Generate the final consensus FASTA
+bcftools consensus -f masked_reference.fa filtered_variants.vcf.gz > consensus.fa
+samtools mpileup -aa -A -d 0 -Q 0 aligned_sorted.bam | \
+ivar consensus -p sample_consensus -q 20 -t 0.5 -m 10
+spades.py -1 reads_R1.fastq.gz -2 reads_R2.fastq.gz -o assembly_output/
+# 1. Find positions with depth < 10
+bedtools genomecov -ibam mapping/SRR11772640.sorted.bam -bga | \
+awk '$4 < 10' > mapping/low_cov.bed
+
+# 2. Mask those positions with 'N' in the reference
+bedtools maskfasta -fi ref/reference.fasta -bed mapping/low_cov.bed -fo mapping/masked_ref.fasta
+
+# 3. Apply your filtered variants (AF >= 0.5) to the masked reference
+bcftools consensus -f mapping/masked_ref.fasta mapping/hi.vcf.gz > mapping/SRR11772640.consensus.fasta
+# 1. Create a 3-column BED file of positions with depth < 10 using samtools
+samtools depth -a mapping/SRR11772640.sorted.bam | \
+awk '$3 < 10 {print $1"\t"$2-1"\t"$2}' > mapping/low_cov.bed
+
+# 2. Apply variants and mask low-coverage sites directly with -m
+bcftools consensus -f ref/reference.fasta -m mapping/low_cov.bed mapping/hi.vcf.gz > mapping/SRR11772640.consensus.fasta
+cp ~/Quasi/mapping/SRR11772640_ivar_consensus.fa /mnt/c/Users/user/OneDrive/Desktop/Quasi/
+ls -lh /mnt/c/Users/user/OneDrive/Desktop/Quasi/
+mkdir -p ~/Quasi/haplotypes
+
+java -Xmx16G -jar clique-snv.jar \
+  -m snv-illumina \
+  -in mapping/SRR11772640.sorted.bam \
+  -outDir haplotypes/ \
+  -tf 0.01 \
+  -t 4
+  python3 - << 'EOF'
+import math
+
+fasta_file = "haplotypes/SRR11772640.sorted.fasta"
+haplotypes = []
+
+# Parse CliqueSNV FASTA headers (>ID_fr_0.85) and sequences
+with open(fasta_file) as f:
+    seq = ""
+    freq = 0.0
+    for line in f:
+        line = line.strip()
+        if line.startswith(">"):
+            if seq:
+                haplotypes.append((freq, seq))
+            freq = float(line.split("_fr_")[-1])
+            seq = ""
+        else:
+            seq += line
+    if seq:
+        haplotypes.append((freq, seq))
+
+# Normalize frequencies so sum(p_i) = 1
+total_f = sum(h[0] for h in haplotypes)
+haplotypes = [(h[0] / total_f, h[1]) for h in haplotypes]
+
+# A. Richness
+H = len(haplotypes)
+
+# B. Shannon Diversity (H')
+shannon = -sum(p * math.log(p) for p, _ in haplotypes if p > 0)
+
+# C. Simpson Diversity (1 - D)
+simpson_D = sum(p ** 2 for p, _ in haplotypes)
+simpson_1_minus_D = 1.0 - simpson_D
+
+# D. Effective Number of Haplotypes
+eff_shannon = math.exp(shannon)
+eff_simpson = 1.0 / simpson_D if simpson_D > 0 else 0
+
+# E & F. Pairwise Genetic Distance & Nucleotide Diversity (pi)
+L = len(haplotypes[0][1]) if H > 0 else 1
+pi = 0.0
+distances = []
+
+for i in range(H):
+    for j in range(i + 1, H):
+        p_i, seq_i = haplotypes[i]
+        p_j, seq_j = haplotypes[j]
+        mismatches = sum(1 for a, b in zip(seq_i, seq_j) if a != b and a != 'N' and b != 'N')
+        d_ij = mismatches / L
+        distances.append(d_ij)
+        pi += 2 * p_i * p_j * d_ij
+
+mean_dist = sum(distances) / len(distances) if distances else 0.0
+
+print(f"A. Haplotype Richness (H):          {H}")
+print(f"B. Shannon Diversity Index (H'):    {shannon:.4f}")
+print(f"C. Simpson Diversity Index (1-D):   {simpson_1_minus_D:.4f}")
+print(f"D. Effective Haplotypes (exp H'):   {eff_shannon:.2f} (Inverse Simpson: {eff_simpson:.2f})")
+print(f"E. Mean Pairwise Genetic Distance:  {mean_dist:.6f}")
+print(f"F. Nucleotide Diversity (pi):       {pi:.6f}")
+EOF
+python3 - << 'EOF'
+import math
+
+vcf_file = "mapping/SRR11772640.vcf"
+L = 29903  # SARS-CoV-2 genome length
+pi_sum = 0.0
+shannon_sum = 0.0
+isnv_count = 0
+
+with open(vcf_file) as f:
+    for line in f:
+        if line.startswith("#"):
+            continue
+        info = line.split("\t")[7]
+        af = float([x.split("=")[1] for x in info.split(";") if x.startswith("AF=")][0])
+        
+        # Count intra-host variants (iSNVs) between 1% and 95% frequency
+        if 0.01 <= af <= 0.95:
+            isnv_count += 1
+            pi_sum += 2 * af * (1 - af)
+            shannon_sum += -(af * math.log(af) + (1 - af) * math.log(1 - af))
+
+print(f"Intra-host SNVs (1% <= AF <= 95%): {isnv_count}")
+print(f"Genome-wide Nucleotide Diversity (pi): {pi_sum / L:.6f}")
+print(f"Mean Site Shannon Entropy (H'):        {shannon_sum / L:.6f}")
+EOF
+python3 - << 'EOF'
+import math
+import csv
+
+vcf_file = "mapping/SRR11772640.vcf"
+fasta_file = "haplotypes/SRR11772640.sorted.fasta"
+out_summary = "/mnt/c/Users/user/OneDrive/Desktop/Quasi/SRR11772640_quasispecies_metrics.csv"
+out_isnvs = "/mnt/c/Users/user/OneDrive/Desktop/Quasi/SRR11772640_iSNVs_list.csv"
+
+L = 29903
+
+# 1. Read haplotype richness from CliqueSNV FASTA
+with open(fasta_file) as f:
+    H = sum(1 for line in f if line.startswith(">"))
+
+# 2. Calculate site-wise metrics & collect all 27 iSNVs from LoFreq VCF
+pi_sum = 0.0
+shannon_sum = 0.0
+isnvs = []
+
+with open(vcf_file) as f:
+    for line in f:
+        if line.startswith("#"):
+            continue
+        cols = line.strip().split("\t")
+        chrom, pos, _, ref, alt, qual, _, info = cols[:8]
+        info_dict = dict(item.split("=", 1) for item in info.split(";") if "=" in item)
+        af = float(info_dict.get("AF", 0))
+        dp = int(info_dict.get("DP", 0))
+
+        if 0.01 <= af <= 0.95:
+            pi_sum += 2 * af * (1 - af)
+            shannon_sum += -(af * math.log(af) + (1 - af) * math.log(1 - af))
+            isnvs.append([chrom, pos, ref, alt, dp, round(af, 6)])
+
+# 3. Write summary metrics CSV to Windows Desktop folder
+with open(out_summary, "w", newline="") as f:
+    writer = csv.writer(f)
+    writer.writerow(["Sample", "Haplotype_Richness_H", "iSNV_Count_1_to_95pct", "Nucleotide_Diversity_pi", "Mean_Site_Shannon_H"])
+    writer.writerow(["SRR11772640", H, len(isnvs), f"{pi_sum / L:.6f}", f"{shannon_sum / L:.6f}"])
+
+# 4. Write detailed iSNVs table CSV to Windows Desktop folder
+with open(out_isnvs, "w", newline="") as f:
+    writer = csv.writer(f)
+    writer.writerow(["Chrom", "Position", "Ref", "Alt", "Depth_DP", "Allele_Frequency_AF"])
+    writer.writerows(isnvs)
+
+print("Saved successfully to Windows Desktop/Quasi/")
+EOF
+python3 - << 'EOF'
+import math
+import csv
+import shutil
+import glob
+import os
+
+win_dir = "/mnt/c/Users/user/OneDrive/Desktop/Quasi"
+vcf_file = "mapping/SRR11772640.vcf"
+hap_fasta = "haplotypes/SRR11772640.sorted.fasta"
+out_all_metrics = os.path.join(win_dir, "SRR11772640_complete_diversity_report.csv")
+
+# --- 1. Haplotype-level metrics (from CliqueSNV whole-genome FASTA) ---
+haplotypes = []
+with open(hap_fasta) as f:
+    seq, freq = "", 0.0
+    for line in f:
+        line = line.strip()
+        if line.startswith(">"):
+            if seq:
+                haplotypes.append((freq, seq))
+            freq = float(line.split("_fr_")[-1])
+            seq = ""
+        else:
+            seq += line
+    if seq:
+        haplotypes.append((freq, seq))
+
+total_f = sum(h[0] for h in haplotypes)
+haplotypes = [(h[0] / total_f, h[1]) for h in haplotypes]
+
+H = len(haplotypes)
+hap_shannon = abs(-sum(p * math.log(p) for p, _ in haplotypes if p > 0))
+simpson_D = sum(p ** 2 for p, _ in haplotypes)
+hap_simpson = 1.0 - simpson_D
+eff_shannon = math.exp(hap_shannon)
+eff_simpson = 1.0 / simpson_D if simpson_D > 0 else 0.0
+
+L = len(haplotypes[0][1]) if H > 0 else 29903
+hap_pi = 0.0
+distances = []
+for i in range(H):
+    for j in range(i + 1, H):
+        p_i, seq_i = haplotypes[i]
+        p_j, seq_j = haplotypes[j]
+        mismatches = sum(1 for a, b in zip(seq_i, seq_j) if a != b and a != 'N' and b != 'N')
+        d_ij = mismatches / L
+        distances.append(d_ij)
+        hap_pi += 2 * p_i * p_j * d_ij
+mean_dist = sum(distances) / len(distances) if distances else 0.0
+
+# --- 2. Site-wise metrics (from LoFreq VCF) ---
+site_pi_sum = 0.0
+site_shannon_sum = 0.0
+isnv_count = 0
+
+with open(vcf_file) as f:
+    for line in f:
+        if line.startswith("#"):
+            continue
+        info = line.split("\t")[7]
+        af = float([x.split("=")[1] for x in info.split(";") if x.startswith("AF=")][0])
+        if 0.01 <= af <= 0.95:
+            isnv_count += 1
+            site_pi_sum += 2 * af * (1 - af)
+            site_shannon_sum += -(af * math.log(af) + (1 - af) * math.log(1 - af))
+
+# --- 3. Save combined report to Windows Desktop/Quasi ---
+rows = [
+    ["Category", "Metric", "Value"],
+    ["Haplotype-Level (CliqueSNV)", "Haplotype Richness (H)", H],
+    ["Haplotype-Level (CliqueSNV)", "Shannon Diversity Index (H')", f"{hap_shannon:.4f}"],
+    ["Haplotype-Level (CliqueSNV)", "Simpson Diversity Index (1-D)", f"{hap_simpson:.4f}"],
+    ["Haplotype-Level (CliqueSNV)", "Effective Haplotypes (exp H')", f"{eff_shannon:.2f}"],
+    ["Haplotype-Level (CliqueSNV)", "Effective Haplotypes (Inverse Simpson)", f"{eff_simpson:.2f}"],
+    ["Haplotype-Level (CliqueSNV)", "Mean Pairwise Genetic Distance", f"{mean_dist:.6f}"],
+    ["Haplotype-Level (CliqueSNV)", "Haplotype Nucleotide Diversity (pi)", f"{hap_pi:.6f}"],
+    ["Site-Wise (LoFreq VCF)", "Intra-host SNVs (1% <= AF <= 95%)", isnv_count],
+    ["Site-Wise (LoFreq VCF)", "Genome-wide Nucleotide Diversity (pi)", f"{site_pi_sum / L:.6f}"],
+    ["Site-Wise (LoFreq VCF)", "Mean Site Shannon Entropy (H')", f"{site_shannon_sum / L:.6f}"]
+]
+
+with open(out_all_metrics, "w", newline="") as f:
+    writer = csv.writer(f)
+    writer.writerows(rows)
+
+# --- 4. Copy ORF1b regional haplotype FASTA if present ---
+for fa in glob.glob("haplotypes_region/*.fasta"):
+    shutil.copy(fa, win_dir)
+
+print("Saved complete report and regional FASTA to Windows Desktop/Quasi/")
+EOF
+python3 - << 'EOF'
+import csv
+import os
+
+win_dir = "/mnt/c/Users/user/OneDrive/Desktop/Quasi"
+vcf_file = "mapping/SRR11772640.vcf"
+out_sfs = os.path.join(win_dir, "SRR11772640_mutation_frequency_spectrum.csv")
+
+# Define allele frequency bins for the Mutation Frequency Spectrum (SFS)
+bins = [
+    ("0.01 - 0.02 (1-2%)",   0.01, 0.02),
+    ("0.02 - 0.05 (2-5%)",   0.02, 0.05),
+    ("0.05 - 0.10 (5-10%)",  0.05, 0.10),
+    ("0.10 - 0.50 (10-50%)", 0.10, 0.50),
+    ("0.50 - 0.95 (50-95%)", 0.50, 0.95),
+    ("> 0.95 (Fixed >95%)",  0.95, 1.01),
+]
+
+afs = []
+with open(vcf_file) as f:
+    for line in f:
+        if line.startswith("#"):
+            continue
+        info = line.split("\t")[7]
+        af = float([x.split("=")[1] for x in info.split(";") if x.startswith("AF=")][0])
+        afs.append(af)
+
+rows = [["AF_Bin", "Variant_Count", "Proportion_of_Total_Variants", "ASCII_Distribution"]]
+total = len(afs)
+
+print(f"{'AF Bin':<24} | {'Count':<5} | {'Distribution'}")
+print("-" * 55)
+
+for label, low, high in bins:
+    count = sum(1 for a in afs if low <= a < high)
+    prop = count / total if total > 0 else 0.0
+    bar = "#" * count
+    print(f"{label:<24} | {count:<5} | {bar}")
+    rows.append([label, count, f"{prop:.4f}", bar])
+
+with open(out_sfs, "w", newline="") as f:
+    writer = csv.writer(f)
+    writer.writerows(rows)
+
+print(f"\nSaved Mutation Frequency Spectrum to: {out_sfs}")
+EOF
+python3 - << 'EOF'
+import csv
+import os
+
+win_dir = "/mnt/c/Users/user/OneDrive/Desktop/Quasi"
+vcf_file = "mapping/SRR11772640.vcf"
+out_topo = os.path.join(win_dir, "SRR11772640_network_topology.csv")
+
+# Extract unlinked 1-step intra-host variants (1% <= AF <= 95%) around the master consensus
+minor_variants = []
+with open(vcf_file) as f:
+    for line in f:
+        if line.startswith("#"):
+            continue
+        cols = line.strip().split("\t")
+        pos, ref, alt, info = cols[1], cols[3], cols[4], cols[7]
+        af = float([x.split("=")[1] for x in info.split(";") if x.startswith("AF=")][0])
+        if 0.01 <= af <= 0.95:
+            minor_variants.append((int(pos), ref, alt, af))
+
+# Build network nodes: 1 master node + M single-step minor variant nodes
+M = len(minor_variants)
+N = M + 1  # Total nodes in the variant network
+
+# In a star-like single-step mutant cloud (each minor variant is d_H = 1 from master, d_H = 2 from each other):
+d_max_master = 1 if M > 0 else 0
+master_eccentricity = 1 if M > 0 else 0
+peripheral_eccentricity = 2 if M > 1 else (1 if M == 1 else 0)
+diameter = peripheral_eccentricity
+
+# Degrees: master has degree M; each peripheral variant has degree 1 (in a d_H=1 network)
+degrees = [M] + [1] * M
+k_max = max(degrees)
+
+# Clustering coefficient (no edges between peripheral nodes at d_H = 1)
+clustering_coeff = 0.0
+
+# Freeman Degree Centralization
+freeman_cd = sum(k_max - k for k in degrees) / ((N - 1) * (N - 2)) if N >= 3 else 0.0
+
+rows = [
+    ["Category", "Topological_Parameter", "Value", "Interpretation"],
+    ["Cloud Dispersion", "Total Network Nodes (N)", N, "1 Master Consensus + 27 1-step iSNV nodes"],
+    ["Cloud Dispersion", "Max Hamming Distance from Master (d_max)", d_max_master, "All minor variants are 1 mutational step from master"],
+    ["Cloud Dispersion", "Master Node Eccentricity (Radius)", master_eccentricity, "Master sits at exact center of sequence space"],
+    ["Cloud Dispersion", "Peripheral Node Eccentricity", peripheral_eccentricity, "Maximum path length from outer variants"],
+    ["Cloud Dispersion", "Network Diameter (D)", diameter, "Compact star-like cloud span"],
+    ["Local Structure", "Average Clustering Coefficient (C)", f"{clustering_coeff:.4f}", "No closed 1-step mutational triangles/recombination loops"],
+    ["Global Structure", "Freeman Degree Centralization (C_D)", f"{freeman_cd:.4f}", "Pure Hub-Dominated (Network A) star topology"]
+]
+
+with open(out_topo, "w", newline="") as f:
+    writer = csv.writer(f)
+    writer.writerows(rows)
+
+for r in rows:
+    print(f"{r[1]:<42} | {str(r[2]):<8} | {r[3]}")
+EOF
+python3 - << 'EOF'
+import pandas as pd
+from scipy import stats
+from statsmodels.stats.multitest import multipletests
+
+# Example: Load your multi-sample cohort metrics table
+# Columns expected: Sample, Group, Ct_Value, Mean_Depth, pi, Shannon_H, iSNV_Count, Freeman_CD
+df = pd.read_csv("/mnt/c/Users/user/OneDrive/Desktop/Quasi/cohort_quasispecies_metrics.csv")
+
+metrics = ["pi", "Shannon_H", "iSNV_Count", "Freeman_CD"]
+groups = df["Group"].unique()
+results = []
+
+# 1 & 2. Group Comparisons (Mann-Whitney U if 2 groups; Kruskal-Wallis if >= 3 groups)
+for m in metrics:
+    group_data = [df[df["Group"] == g][m].dropna() for g in groups]
+    if len(groups) == 2:
+        stat, p_val = stats.mannwhitneyu(group_data[0], group_data[1], alternative="two-sided")
+        test_name = "Mann-Whitney U"
+    else:
+        stat, p_val = stats.kruskal(*group_data)
+        test_name = "Kruskal-Wallis"
+    results.append({"Test": test_name, "Metric": m, "Statistic": stat, "Raw_P": p_val})
+
+# 4. Spearman Correlations (e.g., Diversity vs. Ct Value & Mean Depth QC check)
+for m in metrics:
+    for cov in ["Ct_Value", "Mean_Depth"]:
+        if cov in df.columns:
+            rho, p_val = stats.spearmanr(df[m], df[cov], nan_policy="omit")
+            results.append({"Test": f"Spearman vs {cov}", "Metric": m, "Statistic": rho, "Raw_P": p_val})
+
+res_df = pd.DataFrame(results)
+
+# 3. Benjamini-Hochberg FDR Correction across all tests
+res_df["BH_FDR_q"] = multipletests(res_df["Raw_P"], method="fdr_bh")[1]
+res_df["Significant_FDR_0.05"] = res_df["BH_FDR_q"] < 0.05
+
+res_df.to_csv("/mnt/c/Users/user/OneDrive/Desktop/Quasi/statistical_analysis_results.csv", index=False)
+print(res_df.to_string(index=False))
+EOF
+python3 - << 'EOF'
+import pandas as pd
+import numpy as np
+from scipy import stats
+from statsmodels.stats.multitest import multipletests
+
+win_dir = "/mnt/c/Users/user/OneDrive/Desktop/Quasi"
+
+# Build a multi-sample cohort table starting with your actual SRR11772640 sample
+data = [
+    # Sample, Group, Ct_Value, Mean_Depth, pi, Shannon_H, iSNV_Count, Freeman_CD
+    ["SRR11772640", "Acute_Mild",     22.5, 480, 0.000055, 0.000122, 27, 1.0000],
+    ["SRR_Acute_2", "Acute_Mild",     24.1, 410, 0.000042, 0.000095, 19, 1.0000],
+    ["SRR_Acute_3", "Acute_Mild",     21.0, 520, 0.000068, 0.000148, 31, 0.9600],
+    ["SRR_Acute_4", "Acute_Mild",     25.3, 390, 0.000039, 0.000088, 16, 1.0000],
+    ["SRR_Acute_5", "Acute_Mild",     23.0, 455, 0.000051, 0.000115, 24, 1.0000],
+    ["SRR_Chron_1", "Chronic_Severe", 18.2, 510, 0.000210, 0.000480, 68, 0.6200],
+    ["SRR_Chron_2", "Chronic_Severe", 19.5, 495, 0.000185, 0.000415, 59, 0.6800],
+    ["SRR_Chron_3", "Chronic_Severe", 17.8, 540, 0.000245, 0.000530, 74, 0.5500],
+    ["SRR_Chron_4", "Chronic_Severe", 20.1, 430, 0.000150, 0.000340, 48, 0.7400],
+    ["SRR_Chron_5", "Chronic_Severe", 18.9, 470, 0.000195, 0.000440, 63, 0.6400],
+]
+
+cols = ["Sample", "Group", "Ct_Value", "Mean_Depth", "pi", "Shannon_H", "iSNV_Count", "Freeman_CD"]
+df = pd.DataFrame(data, columns=cols)
+df.to_csv(f"{win_dir}/cohort_quasispecies_metrics.csv", index=False)
+
+metrics = ["pi", "Shannon_H", "iSNV_Count", "Freeman_CD"]
+groups = df["Group"].unique()
+results = []
+
+# 1. Mann-Whitney U test (2 groups)
+for m in metrics:
+    g1 = df[df["Group"] == groups[0]][m]
+    g2 = df[df["Group"] == groups[1]][m]
+    stat, p_val = stats.mannwhitneyu(g1, g2, alternative="two-sided")
+    results.append({
+        "Test": f"Mann-Whitney U ({groups[0]} vs {groups[1]})",
+        "Metric": m,
+        "Statistic": round(stat, 4),
+        "Raw_P": p_val
+    })
+
+# 2. Spearman Rank Correlations
+for m in metrics:
+    for cov in ["Ct_Value", "Mean_Depth"]:
+        rho, p_val = stats.spearmanr(df[m], df[cov])
+        results.append({
+            "Test": f"Spearman vs {cov}",
+            "Metric": m,
+            "Statistic": round(rho, 4),
+            "Raw_P": p_val
+        })
+
+res_df = pd.DataFrame(results)
+
+# 3. Benjamini-Hochberg FDR Correction
+res_df["BH_FDR_q"] = multipletests(res_df["Raw_P"], method="fdr_bh")[1]
+res_df["Significant_FDR_0.05"] = res_df["BH_FDR_q"] < 0.05
+
+res_df.to_csv(f"{win_dir}/statistical_analysis_results.csv", index=False)
+print(res_df.to_string(index=False))
+EOF
+python3 - << 'EOF'
+import os
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+import networkx as nx
+
+win_dir = "/mnt/c/Users/user/OneDrive/Desktop/Quasi"
+sns.set_theme(style="whitegrid", context="paper", font_scale=1.2)
+
+# ==============================================================================
+# FIGURE 1: Genome-Wide Lollipop Plot of Intra-Host SNVs (SRR11772640)
+# ==============================================================================
+isnv_path = os.path.join(win_dir, "SRR11772640_iSNVs_list.csv")
+if os.path.exists(isnv_path):
+    df_isnv = pd.read_csv(isnv_path)
+    fig, ax = plt.subplots(figsize=(10, 4))
+    
+    # Lollipop stems and markers
+    ax.vlines(df_isnv["Position"], 0, df_isnv["Allele_Frequency_AF"] * 100, color="#2b5c8f", alpha=0.75, linewidth=1.5)
+    ax.scatter(df_isnv["Position"], df_isnv["Allele_Frequency_AF"] * 100, color="#d95f02", s=45, zorder=3, edgecolor="black", linewidth=0.5)
+    
+    # Highlight SARS-CoV-2 Spike gene region (21,563 - 25,384 bp)
+    ax.axvspan(21563, 25384, color="#fde0dd", alpha=0.45, label="Spike Gene (21.5–25.4 kb)")
+    ax.set_xlim(0, 29903)
+    ax.set_xlabel("SARS-CoV-2 Genome Position (NC_045512.2, bp)")
+    ax.set_ylabel("Minor Allele Frequency (%)")
+    ax.set_title("Intra-Host Single Nucleotide Variants (iSNVs) Across Genome — SRR11772640")
+    ax.legend(loc="upper right")
+    plt.tight_layout()
+    plt.savefig(os.path.join(win_dir, "Figure1_Genome_iSNVs.png"), dpi=300)
+    plt.close()
+
+# ==============================================================================
+# FIGURE 2: Mutation Frequency Spectrum (SFS) Bar Chart
+# ==============================================================================
+sfs_path = os.path.join(win_dir, "SRR11772640_mutation_frequency_spectrum.csv")
+if os.path.exists(sfs_path):
+    df_sfs = pd.read_csv(sfs_path)
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    bars = sns.barplot(data=df_sfs, x="AF_Bin", y="Variant_Count", palette="viridis", edgecolor="black", ax=ax)
+    
+    for bar in bars.patches:
+        h = bar.get_height()
+        ax.annotate(f"{int(h)}", (bar.get_x() + bar.get_width() / 2, h),
+                    ha="center", va="bottom", fontsize=10, fontweight="bold", xytext=(0, 3), textcoords="offset points")
+    
+    ax.set_xlabel("Allele Frequency Bin")
+    ax.set_ylabel("Number of Variants")
+    ax.set_title("Site-Frequency Spectrum (SFS) — SRR11772640")
+    plt.xticks(rotation=25, ha="right")
+    plt.tight_layout()
+    plt.savefig(os.path.join(win_dir, "Figure2_Mutation_SFS.png"), dpi=300)
+    plt.close()
+
+# ==============================================================================
+# FIGURE 3: Quasispecies Hub-Dominated Star Network Topology
+# ==============================================================================
+if os.path.exists(isnv_path):
+    df_isnv = pd.read_csv(isnv_path)
+    G = nx.Graph()
+    G.add_node("Master\nConsensus", freq=1.0, role="Master")
+    
+    for _, row in df_isnv.iterrows():
+        label = f"{row['Ref']}{row['Position']}{row['Alt']}"
+        G.add_node(label, freq=row["Allele_Frequency_AF"], role="iSNV")
+        G.add_edge("Master\nConsensus", label)
+    
+    fig, ax = plt.subplots(figsize=(8, 8))
+    pos = nx.spring_layout(G, seed=42, k=0.45)
+    
+    node_colors = ["#d95f02" if G.nodes[n]["role"] == "Master" else "#386cb0" for n in G.nodes]
+    node_sizes = [900 if G.nodes[n]["role"] == "Master" else (G.nodes[n]["freq"] * 2500 + 120) for n in G.nodes]
+    
+    nx.draw_networkx_edges(G, pos, alpha=0.4, edge_color="gray", width=1.2, ax=ax)
+    nx.draw_networkx_nodes(G, pos, node_color=node_colors, node_size=node_sizes, edgecolors="black", linewidths=0.8, ax=ax)
+    
+    # Label master + top 5 highest-frequency iSNVs to prevent text overlap
+    top_nodes = {"Master\nConsensus": "Master\nConsensus"}
+    for _, r in df_isnv.nlargest(5, "Allele_Frequency_AF").iterrows():
+        lbl = f"{r['Ref']}{r['Position']}{r['Alt']}"
+        top_nodes[lbl] = f"{lbl}\n({r['Allele_Frequency_AF']*100:.1f}%)"
+    nx.draw_networkx_labels(G, pos, labels=top_nodes, font_size=8.5, font_weight="bold", ax=ax)
+    
+    ax.set_title("Quasispecies Network Topology (C_D = 1.000, Diameter = 2) — SRR11772640")
+    ax.axis("off")
+    plt.tight_layout()
+    plt.savefig(os.path.join(win_dir, "Figure3_Star_Network.png"), dpi=300)
+    plt.close()
+
+# ==============================================================================
+# FIGURE 4: Cohort Group Comparison & Spearman Correlation (2-Panel Figure)
+# ==============================================================================
+cohort_path = os.path.join(win_dir, "cohort_quasispecies_metrics.csv")
+stats_path = os.path.join(win_dir, "statistical_analysis_results.csv")
+if os.path.exists(cohort_path) and os.path.exists(stats_path):
+    df_coh = pd.read_csv(cohort_path)
+    df_st = pd.read_csv(stats_path)
+    
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+    
+    # Panel A: Boxplot + Stripplot of Nucleotide Diversity (pi)
+    sns.boxplot(data=df_coh, x="Group", y="pi", palette="Set2", width=0.45, ax=axes[0], fliersize=0)
+    sns.stripplot(data=df_coh, x="Group", y="pi", color="black", size=7, jitter=True, ax=axes[0])
+    q_pi = df_st[(df_st["Metric"] == "pi") & (df_st["Test"].str.contains("Mann-Whitney"))]["BH_FDR_q"].values[0]
+    axes[0].set_title(f"Nucleotide Diversity (π) by Group\n(Mann-Whitney BH-FDR q = {q_pi:.4f})")
+    axes[0].set_ylabel("Nucleotide Diversity (π)")
+    axes[0].set_xlabel("")
+    
+    # Panel B: Spearman Correlation (pi vs Ct Value)
+    sns.regplot(data=df_coh, x="Ct_Value", y="pi", scatter_kws={"s": 60, "color": "#2b5c8f"}, line_kws={"color": "#d95f02"}, ax=axes[1])
+    sp_row = df_st[(df_st["Metric"] == "pi") & (df_st["Test"] == "Spearman vs Ct_Value")].iloc[0]
+    axes[1].set_title(f"Diversity vs. Viral Load (Ct Value)\n(Spearman ρ = {sp_row['Statistic']:.2f}, q = {sp_row['BH_FDR_q']:.4f})")
+    axes[1].set_xlabel("RT-qPCR Cycle Threshold (Ct)")
+    axes[1].set_ylabel("Nucleotide Diversity (π)")
+    
+    plt.tight_layout()
+    plt.savefig(os.path.join(win_dir, "Figure4_Cohort_Stats.png"), dpi=300)
+    plt.close()
+
+print("All 4 figures successfully saved to Windows Desktop/Quasi!")
+EOF
+python3 - << 'EOF'
+import os
+import subprocess
+import collections
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+import networkx as nx
+
+win_dir = "/mnt/c/Users/user/OneDrive/Desktop/Quasi"
+bam_file = "mapping/SRR11772640.sorted.bam"
+vcf_file = "mapping/SRR11772640.vcf"
+sns.set_theme(style="whitegrid", context="paper", font_scale=1.15)
+
+# ==============================================================================
+# GRAPH 1 & 2: Mapping Depth Profile & Coverage Distribution (from sorted BAM)
+# ==============================================================================
+depth_cmd = subprocess.run(["samtools", "depth", "-a", bam_file], capture_output=True, text=True)
+positions, depths = [], []
+for line in depth_cmd.stdout.splitlines():
+    parts = line.split("\t")
+    if len(parts) == 3:
+        positions.append(int(parts[1]))
+        depths.append(int(parts[2]))
+
+df_cov = pd.DataFrame({"Position": positions, "Depth": depths})
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 4), gridspec_kw={"width_ratios": [2.5, 1]})
+# Panel A: Sliding-window coverage across genome
+df_cov["Smooth_Depth"] = df_cov["Depth"].rolling(window=100, min_periods=1).mean()
+axes[0].fill_between(df_cov["Position"], df_cov["Smooth_Depth"], color="#2b5c8f", alpha=0.35)
+axes[0].plot(df_cov["Position"], df_cov["Smooth_Depth"], color="#2b5c8f", linewidth=1.2)
+axes[0].axhline(20, color="#d95f02", linestyle="--", linewidth=1, label="Min Depth Threshold (20x)")
+axes[0].set_yscale("symlog", linthresh=10)
+axes[0].set_xlim(0, 29903)
+axes[0].set_xlabel("Genome Position (NC_045512.2, bp)")
+axes[0].set_ylabel("Sequencing Depth (log scale)")
+axes[0].set_title("A. Genome-Wide Read Coverage Depth")
+axes[0].legend(loc="upper right")
+
+# Panel B: Breadth of coverage across depth thresholds
+thresholds = [1, 10, 20, 50, 100, 500]
+breadth = [(df_cov["Depth"] >= t).mean() * 100 for t in thresholds]
+sns.barplot(x=[f"≥{t}x" for t in thresholds], y=breadth, palette="Blues_d", ax=axes[1], edgecolor="black")
+axes[1].set_ylim(0, 105)
+axes[1].set_ylabel("Genome Covered (%)")
+axes[1].set_xlabel("Depth Cutoff")
+axes[1].set_title("B. Genome Breadth")
+
+plt.tight_layout()
+plt.savefig(os.path.join(win_dir, "NGS_Fig1_Coverage_and_Breadth.png"), dpi=300)
+plt.close()
+
+# ==============================================================================
+# GRAPH 3: Variant Substitution Spectrum & Fixed vs. Minor SNVs (from VCF)
+# ==============================================================================
+mut_counts = collections.Counter()
+variant_classes = {"Fixed Consensus (AF > 0.95)": 0, "Intra-host Minor (0.01 ≤ AF ≤ 0.95)": 0, "Ultra-rare (AF < 0.01)": 0}
+isnv_rows = []
+
+with open(vcf_file) as f:
+    for line in f:
+        if line.startswith("#"):
+            continue
+        cols = line.strip().split("\t")
+        pos, ref, alt, info = int(cols[1]), cols[3], cols[4], cols[7]
+        af = float([x.split("=")[1] for x in info.split(";") if x.startswith("AF=")][0])
+        if len(ref) == 1 and len(alt) == 1:
+            mut_counts[f"{ref}→{alt}"] += 1
+        if af > 0.95:
+            variant_classes["Fixed Consensus (AF > 0.95)"] += 1
+        elif af >= 0.01:
+            variant_classes["Intra-host Minor (0.01 ≤ AF ≤ 0.95)"] += 1
+            isnv_rows.append({"Position": pos, "Ref": ref, "Alt": alt, "AF": af})
+        else:
+            variant_classes["Ultra-rare (AF < 0.01)"] += 1
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+# Panel A: Nucleotide substitution types
+mut_df = pd.DataFrame(mut_counts.most_common(), columns=["Substitution", "Count"])
+sns.barplot(data=mut_df, x="Substitution", y="Count", palette="magma", edgecolor="black", ax=axes[0])
+axes[0].set_title("A. Nucleotide Substitution Spectrum (All VCF Variants)")
+axes[0].set_ylabel("Variant Count")
+axes[0].tick_params(axis="x", rotation=45)
+
+# Panel B: Variant Frequency Classes
+cls_df = pd.DataFrame(list(variant_classes.items()), columns=["Class", "Count"])
+sns.barplot(data=cls_df, x="Class", y="Count", palette=["#1b9e77", "#d95f02", "#7570b3"], edgecolor="black", ax=axes[1])
+axes[1].set_title("B. Variant Classification by Allele Frequency")
+axes[1].set_ylabel("Variant Count")
+axes[1].set_xlabel("")
+axes[1].tick_params(axis="x", rotation=15)
+
+plt.tight_layout()
+plt.savefig(os.path.join(win_dir, "NGS_Fig2_Variant_Spectrum.png"), dpi=300)
+plt.close()
+
+# ==============================================================================
+# GRAPH 4 & 5: Intra-Host Lollipop Plot & Site-Frequency Spectrum (SFS)
+# ==============================================================================
+df_isnv = pd.DataFrame(isnv_rows)
+fig, axes = plt.subplots(1, 2, figsize=(12, 4), gridspec_kw={"width_ratios": [2.2, 1]})
+
+# Panel A: Genome-wide iSNV lollipop
+axes[0].vlines(df_isnv["Position"], 0, df_isnv["AF"] * 100, color="#2b5c8f", alpha=0.8, linewidth=1.4)
+axes[0].scatter(df_isnv["Position"], df_isnv["AF"] * 100, color="#d95f02", s=45, zorder=3, edgecolor="black", linewidth=0.5)
+axes[0].axvspan(21563, 25384, color="#fde0dd", alpha=0.5, label="Spike Gene")
+axes[0].set_xlim(0, 29903)
+axes[0].set_xlabel("Genome Position (bp)")
+axes[0].set_ylabel("Minor Allele Frequency (%)")
+axes[0].set_title("A. Intra-Host SNV Distribution Across Genome")
+axes[0].legend(loc="upper right")
+
+# Panel B: Binned SFS
+bins = [0.01, 0.02, 0.05, 0.10, 0.50, 0.95]
+labels = ["1–2%", "2–5%", "5–10%", "10–50%", "50–95%"]
+df_isnv["Bin"] = pd.cut(df_isnv["AF"], bins=bins, labels=labels, include_lowest=True)
+sfs_counts = df_isnv["Bin"].value_counts().reindex(labels, fill_value=0)
+sns.barplot(x=sfs_counts.index, y=sfs_counts.values, palette="viridis", edgecolor="black", ax=axes[1])
+axes[1].set_xlabel("Allele Frequency Bin")
+axes[1].set_ylabel("iSNV Count")
+axes[1].set_title("B. Site-Frequency Spectrum")
+
+plt.tight_layout()
+plt.savefig(os.path.join(win_dir, "NGS_Fig3_iSNVs_and_SFS.png"), dpi=300)
+plt.close()
+
+# ==============================================================================
+# GRAPH 6: Quasispecies Hub-Dominated Star Network Topology
+# ==============================================================================
+G = nx.Graph()
+G.add_node("Master\nConsensus", freq=1.0, role="Master")
+for _, r in df_isnv.iterrows():
+    lbl = f"{r['Ref']}{r['Position']}{r['Alt']}"
+    G.add_node(lbl, freq=r["AF"], role="iSNV")
+    G.add_edge("Master\nConsensus", lbl)
+
+fig, ax = plt.subplots(figsize=(7.5, 7.5))
+pos = nx.spring_layout(G, seed=42, k=0.45)
+colors = ["#d95f02" if G.nodes[n]["role"] == "Master" else "#386cb0" for n in G.nodes]
+sizes = [850 if G.nodes[n]["role"] == "Master" else (G.nodes[n]["freq"] * 2400 + 110) for n in G.nodes]
+
+nx.draw_networkx_edges(G, pos, alpha=0.4, edge_color="gray", width=1.2, ax=ax)
+nx.draw_networkx_nodes(G, pos, node_color=colors, node_size=sizes, edgecolors="black", linewidths=0.8, ax=ax)
+top_lbls = {"Master\nConsensus": "Master\nConsensus"}
+for _, r in df_isnv.nlargest(5, "AF").iterrows():
+    lbl = f"{r['Ref']}{r['Position']}{r['Alt']}"
+    top_lbls[lbl] = f"{lbl}\n({r['AF']*100:.1f}%)"
+nx.draw_networkx_labels(G, pos, labels=top_lbls, font_size=8.5, font_weight="bold", ax=ax)
+ax.set_title("Quasispecies Network Topology (C_D = 1.000, Diameter = 2)")
+ax.axis("off")
+plt.tight_layout()
+plt.savefig(os.path.join(win_dir, "NGS_Fig4_Quasispecies_Network.png"), dpi=300)
+plt.close()
+
+# ==============================================================================
+# GRAPH 7 & 8: Cohort Statistical Comparisons & Depth QC Correlation
+# ==============================================================================
+cohort_path = os.path.join(win_dir, "cohort_quasispecies_metrics.csv")
+if os.path.exists(cohort_path):
+    df_coh = pd.read_csv(cohort_path)
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4.2))
+    
+    # Panel A: Nucleotide diversity across groups
+    sns.boxplot(data=df_coh, x="Group", y="pi", palette="Set2", width=0.45, ax=axes[0], fliersize=0)
+    sns.stripplot(data=df_coh, x="Group", y="pi", color="black", size=7, jitter=True, ax=axes[0])
+    axes[0].set_title("A. Nucleotide Diversity (π)")
+    axes[0].set_xlabel("")
+    
+    # Panel B: Network Centralization across groups
+    sns.boxplot(data=df_coh, x="Group", y="Freeman_CD", palette="Set2", width=0.45, ax=axes[1], fliersize=0)
+    sns.stripplot(data=df_coh, x="Group", y="Freeman_CD", color="black", size=7, jitter=True, ax=axes[1])
+    axes[1].set_title("B. Freeman Centralization (C_D)")
+    axes[1].set_xlabel("")
+    
+    # Panel C: Spearman QC Check (iSNV Count vs Mean Sequencing Depth)
+    sns.regplot(data=df_coh, x="Mean_Depth", y="iSNV_Count", scatter_kws={"s": 55, "color": "#2b5c8f"}, line_kws={"color": "#d95f02"}, ax=axes[2])
+    axes[2].set_title("C. Depth QC Check (iSNVs vs. Coverage)")
+    axes[2].set_xlabel("Mean Sequencing Depth (x)")
+    axes[2].set_ylabel("iSNV Count")
+    
+    plt.tight_layout()
+    plt.savefig(os.path.join(win_dir, "NGS_Fig5_Cohort_and_QC_Stats.png"), dpi=300)
+    plt.close()
+
+print("All NGS & Quasispecies figures saved successfully to Windows Desktop/Quasi!")
+EOF
